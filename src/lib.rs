@@ -151,6 +151,10 @@ fn validate_permutation(perm: &[usize], shape: &[usize]) -> Result<()> {
 
 /// Calculate total number of elements from shape
 fn total_elements(shape: &[usize]) -> Result<usize> {
+    // The product of the other extents may overflow before it reaches the 0.
+    if shape.contains(&0) {
+        return Ok(0);
+    }
     shape
         .iter()
         .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
@@ -205,7 +209,7 @@ fn validate_num_threads(num_threads: usize) -> Result<c_int> {
     usize_to_c_int(num_threads, "num_threads")
 }
 
-/// Dimension arguments of one HPTT call.
+/// Dimension arguments and thread count of one HPTT call.
 ///
 /// Every array has `dim` elements, and `dim` and every extent are at least 1.
 #[derive(Debug, PartialEq, Eq)]
@@ -218,7 +222,9 @@ struct HpttDims {
     num_threads: c_int,
 }
 
-/// Convert validated dimension arguments for HPTT; `None` means there is no element to write.
+/// Convert validated dimension arguments for HPTT, and validate and convert the thread count.
+///
+/// `None` means there is no element to write.
 ///
 /// HPTT's `Transpose::verifyParameter` calls `exit(-1)` for `dim < 1` and for an extent
 /// below 1, so neither may reach it. A rank-0 tensor is passed as shape `[1]`, which has
@@ -282,6 +288,129 @@ fn optional_ptr(values: &Option<Vec<c_int>>) -> *const c_int {
     values.as_ref().map_or(std::ptr::null(), |v| v.as_ptr())
 }
 
+type RealKernel<T> = unsafe extern "C" fn(
+    perm: *const c_int,
+    dim: c_int,
+    alpha: T,
+    a: *const T,
+    size_a: *const c_int,
+    outer_size_a: *const c_int,
+    beta: T,
+    b: *mut T,
+    outer_size_b: *const c_int,
+    num_threads: c_int,
+    use_row_major: c_int,
+);
+
+type ComplexKernel<T> = unsafe extern "C" fn(
+    perm: *const c_int,
+    dim: c_int,
+    alpha: T,
+    conj_a: bool,
+    a: *const T,
+    size_a: *const c_int,
+    outer_size_a: *const c_int,
+    beta: T,
+    b: *mut T,
+    outer_size_b: *const c_int,
+    num_threads: c_int,
+    use_row_major: c_int,
+);
+
+/// HPTT's C function for one element type, with the conjugation flag that only the
+/// complex functions take.
+enum Kernel<T> {
+    Real(RealKernel<T>),
+    Complex(ComplexKernel<T>, bool),
+}
+
+/// One transpose call. `outer` holds the outer sizes of the input and the output.
+struct Transpose<'a, T> {
+    perm: &'a [usize],
+    alpha: T,
+    input: &'a [T],
+    shape: &'a [usize],
+    outer: Option<(&'a [usize], &'a [usize])>,
+    beta: T,
+    output: &'a mut [T],
+    num_threads: usize,
+    order: MemoryOrder,
+    kernel: Kernel<T>,
+}
+
+impl<T> Transpose<'_, T> {
+    /// Check the arguments, then call HPTT if there is an element to write.
+    ///
+    /// Without outer sizes, each buffer must have exactly as many elements as the tensor.
+    /// With them, it must have at least the product of its outer sizes.
+    fn run(self) -> Result<()> {
+        validate_permutation(self.perm, self.shape)?;
+        if let Some((outer_a, outer_b)) = self.outer {
+            let ndim = self.shape.len();
+            validate_outer_size(outer_a, self.shape, ndim)?;
+            let permuted_shape: Vec<usize> = self.perm.iter().map(|&p| self.shape[p]).collect();
+            validate_outer_size(outer_b, &permuted_shape, ndim)?;
+        }
+
+        let (extents_a, extents_b) = self.outer.unwrap_or((self.shape, self.shape));
+        for (extents, actual) in [
+            (extents_a, self.input.len()),
+            (extents_b, self.output.len()),
+        ] {
+            let expected = total_elements(extents)?;
+            if actual < expected || (self.outer.is_none() && actual != expected) {
+                return Err(Error::BufferSizeMismatch { expected, actual });
+            }
+        }
+
+        let Some(dims) = hptt_dims(self.perm, self.shape, self.outer, self.num_threads)? else {
+            return Ok(());
+        };
+        let outer_a = optional_ptr(&dims.outer_a);
+        let outer_b = optional_ptr(&dims.outer_b);
+        let row_major = self.order.to_hptt_flag();
+
+        // SAFETY: every array in `dims` has `dims.dim` elements, and both buffers were
+        // checked above to hold the elements that the sizes describe.
+        // FIXME: HPTT still accesses memory outside the buffers for some padded calls
+        // with an extent of 1, so these checks are not sufficient:
+        // https://github.com/ultimatile/hptt-rs/issues/3
+        unsafe {
+            match self.kernel {
+                Kernel::Real(transpose) => transpose(
+                    dims.perm.as_ptr(),
+                    dims.dim,
+                    self.alpha,
+                    self.input.as_ptr(),
+                    dims.shape.as_ptr(),
+                    outer_a,
+                    self.beta,
+                    self.output.as_mut_ptr(),
+                    outer_b,
+                    dims.num_threads,
+                    row_major,
+                ),
+                Kernel::Complex(transpose, conj) => transpose(
+                    dims.perm.as_ptr(),
+                    dims.dim,
+                    self.alpha,
+                    conj,
+                    self.input.as_ptr(),
+                    dims.shape.as_ptr(),
+                    outer_a,
+                    self.beta,
+                    self.output.as_mut_ptr(),
+                    outer_b,
+                    dims.num_threads,
+                    row_major,
+                ),
+            }
+        }
+
+        Ok(())
+    }
+}
+
 /// Transpose a double-precision (f64) tensor
 ///
 /// Performs the operation: `B[perm] = alpha * A + beta * B[perm]`
@@ -308,7 +437,9 @@ fn optional_ptr(values: &Option<Vec<c_int>>) -> *const c_int {
 /// Returns an error if:
 /// - Permutation length doesn't match shape length
 /// - Permutation is invalid
+/// - The element count overflows `usize`
 /// - Buffer sizes don't match tensor size
+/// - An extent, the rank or `num_threads` doesn't fit in a C `int`
 /// - `num_threads` is 0
 pub fn transpose_f64(
     perm: &[usize],
@@ -320,45 +451,19 @@ pub fn transpose_f64(
     num_threads: usize,
     order: MemoryOrder,
 ) -> Result<()> {
-    validate_permutation(perm, shape)?;
-
-    let total = total_elements(shape)?;
-    if input.len() != total {
-        return Err(Error::BufferSizeMismatch {
-            expected: total,
-            actual: input.len(),
-        });
+    Transpose {
+        perm,
+        alpha,
+        input,
+        shape,
+        outer: None,
+        beta,
+        output,
+        num_threads,
+        order,
+        kernel: Kernel::Real(ffi::dTensorTranspose),
     }
-    if output.len() != total {
-        return Err(Error::BufferSizeMismatch {
-            expected: total,
-            actual: output.len(),
-        });
-    }
-
-    let Some(dims) = hptt_dims(perm, shape, None, num_threads)? else {
-        return Ok(());
-    };
-
-    // SAFETY: every array in `dims` has `dims.dim` elements, and both buffers were
-    // checked above to hold the elements that the sizes describe.
-    unsafe {
-        ffi::dTensorTranspose(
-            dims.perm.as_ptr(),
-            dims.dim,
-            alpha,
-            input.as_ptr(),
-            dims.shape.as_ptr(),
-            std::ptr::null(), // outerSizeA
-            beta,
-            output.as_mut_ptr(),
-            std::ptr::null(), // outerSizeB
-            dims.num_threads,
-            order.to_hptt_flag(),
-        );
-    }
-
-    Ok(())
+    .run()
 }
 
 /// Transpose a sub-tensor of a double-precision (f64) tensor
@@ -379,51 +484,19 @@ pub fn transpose_f64_sub(
     num_threads: usize,
     order: MemoryOrder,
 ) -> Result<()> {
-    validate_permutation(perm, shape)?;
-    let ndim = shape.len();
-    validate_outer_size(outer_size_a, shape, ndim)?;
-    let permuted_shape: Vec<usize> = perm.iter().map(|&p| shape[p]).collect();
-    validate_outer_size(outer_size_b, &permuted_shape, ndim)?;
-
-    let total_a = total_elements(outer_size_a)?;
-    if input.len() < total_a {
-        return Err(Error::BufferSizeMismatch {
-            expected: total_a,
-            actual: input.len(),
-        });
+    Transpose {
+        perm,
+        alpha,
+        input,
+        shape,
+        outer: Some((outer_size_a, outer_size_b)),
+        beta,
+        output,
+        num_threads,
+        order,
+        kernel: Kernel::Real(ffi::dTensorTranspose),
     }
-    let total_b = total_elements(outer_size_b)?;
-    if output.len() < total_b {
-        return Err(Error::BufferSizeMismatch {
-            expected: total_b,
-            actual: output.len(),
-        });
-    }
-
-    let Some(dims) = hptt_dims(perm, shape, Some((outer_size_a, outer_size_b)), num_threads)?
-    else {
-        return Ok(());
-    };
-
-    // SAFETY: every array in `dims` has `dims.dim` elements, and both buffers were
-    // checked above to hold the elements that the sizes describe.
-    unsafe {
-        ffi::dTensorTranspose(
-            dims.perm.as_ptr(),
-            dims.dim,
-            alpha,
-            input.as_ptr(),
-            dims.shape.as_ptr(),
-            optional_ptr(&dims.outer_a),
-            beta,
-            output.as_mut_ptr(),
-            optional_ptr(&dims.outer_b),
-            dims.num_threads,
-            order.to_hptt_flag(),
-        );
-    }
-
-    Ok(())
+    .run()
 }
 
 /// Transpose a single-precision (f32) tensor
@@ -439,45 +512,19 @@ pub fn transpose_f32(
     num_threads: usize,
     order: MemoryOrder,
 ) -> Result<()> {
-    validate_permutation(perm, shape)?;
-
-    let total = total_elements(shape)?;
-    if input.len() != total {
-        return Err(Error::BufferSizeMismatch {
-            expected: total,
-            actual: input.len(),
-        });
+    Transpose {
+        perm,
+        alpha,
+        input,
+        shape,
+        outer: None,
+        beta,
+        output,
+        num_threads,
+        order,
+        kernel: Kernel::Real(ffi::sTensorTranspose),
     }
-    if output.len() != total {
-        return Err(Error::BufferSizeMismatch {
-            expected: total,
-            actual: output.len(),
-        });
-    }
-
-    let Some(dims) = hptt_dims(perm, shape, None, num_threads)? else {
-        return Ok(());
-    };
-
-    // SAFETY: every array in `dims` has `dims.dim` elements, and both buffers were
-    // checked above to hold the elements that the sizes describe.
-    unsafe {
-        ffi::sTensorTranspose(
-            dims.perm.as_ptr(),
-            dims.dim,
-            alpha,
-            input.as_ptr(),
-            dims.shape.as_ptr(),
-            std::ptr::null(),
-            beta,
-            output.as_mut_ptr(),
-            std::ptr::null(),
-            dims.num_threads,
-            order.to_hptt_flag(),
-        );
-    }
-
-    Ok(())
+    .run()
 }
 
 /// Transpose a sub-tensor of a single-precision (f32) tensor
@@ -495,51 +542,19 @@ pub fn transpose_f32_sub(
     num_threads: usize,
     order: MemoryOrder,
 ) -> Result<()> {
-    validate_permutation(perm, shape)?;
-    let ndim = shape.len();
-    validate_outer_size(outer_size_a, shape, ndim)?;
-    let permuted_shape: Vec<usize> = perm.iter().map(|&p| shape[p]).collect();
-    validate_outer_size(outer_size_b, &permuted_shape, ndim)?;
-
-    let total_a = total_elements(outer_size_a)?;
-    if input.len() < total_a {
-        return Err(Error::BufferSizeMismatch {
-            expected: total_a,
-            actual: input.len(),
-        });
+    Transpose {
+        perm,
+        alpha,
+        input,
+        shape,
+        outer: Some((outer_size_a, outer_size_b)),
+        beta,
+        output,
+        num_threads,
+        order,
+        kernel: Kernel::Real(ffi::sTensorTranspose),
     }
-    let total_b = total_elements(outer_size_b)?;
-    if output.len() < total_b {
-        return Err(Error::BufferSizeMismatch {
-            expected: total_b,
-            actual: output.len(),
-        });
-    }
-
-    let Some(dims) = hptt_dims(perm, shape, Some((outer_size_a, outer_size_b)), num_threads)?
-    else {
-        return Ok(());
-    };
-
-    // SAFETY: every array in `dims` has `dims.dim` elements, and both buffers were
-    // checked above to hold the elements that the sizes describe.
-    unsafe {
-        ffi::sTensorTranspose(
-            dims.perm.as_ptr(),
-            dims.dim,
-            alpha,
-            input.as_ptr(),
-            dims.shape.as_ptr(),
-            optional_ptr(&dims.outer_a),
-            beta,
-            output.as_mut_ptr(),
-            optional_ptr(&dims.outer_b),
-            dims.num_threads,
-            order.to_hptt_flag(),
-        );
-    }
-
-    Ok(())
+    .run()
 }
 
 /// Transpose a single-precision complex (Complex32) tensor
@@ -556,46 +571,19 @@ pub fn transpose_c32(
     conj: bool,
     order: MemoryOrder,
 ) -> Result<()> {
-    validate_permutation(perm, shape)?;
-
-    let total = total_elements(shape)?;
-    if input.len() != total {
-        return Err(Error::BufferSizeMismatch {
-            expected: total,
-            actual: input.len(),
-        });
+    Transpose {
+        perm,
+        alpha,
+        input,
+        shape,
+        outer: None,
+        beta,
+        output,
+        num_threads,
+        order,
+        kernel: Kernel::Complex(ffi::cTensorTranspose, conj),
     }
-    if output.len() != total {
-        return Err(Error::BufferSizeMismatch {
-            expected: total,
-            actual: output.len(),
-        });
-    }
-
-    let Some(dims) = hptt_dims(perm, shape, None, num_threads)? else {
-        return Ok(());
-    };
-
-    // SAFETY: every array in `dims` has `dims.dim` elements, and both buffers were
-    // checked above to hold the elements that the sizes describe.
-    unsafe {
-        ffi::cTensorTranspose(
-            dims.perm.as_ptr(),
-            dims.dim,
-            alpha,
-            conj,
-            input.as_ptr(),
-            dims.shape.as_ptr(),
-            std::ptr::null(),
-            beta,
-            output.as_mut_ptr(),
-            std::ptr::null(),
-            dims.num_threads,
-            order.to_hptt_flag(),
-        );
-    }
-
-    Ok(())
+    .run()
 }
 
 /// Transpose a sub-tensor of a single-precision complex (Complex32) tensor
@@ -614,52 +602,19 @@ pub fn transpose_c32_sub(
     conj: bool,
     order: MemoryOrder,
 ) -> Result<()> {
-    validate_permutation(perm, shape)?;
-    let ndim = shape.len();
-    validate_outer_size(outer_size_a, shape, ndim)?;
-    let permuted_shape: Vec<usize> = perm.iter().map(|&p| shape[p]).collect();
-    validate_outer_size(outer_size_b, &permuted_shape, ndim)?;
-
-    let total_a = total_elements(outer_size_a)?;
-    if input.len() < total_a {
-        return Err(Error::BufferSizeMismatch {
-            expected: total_a,
-            actual: input.len(),
-        });
+    Transpose {
+        perm,
+        alpha,
+        input,
+        shape,
+        outer: Some((outer_size_a, outer_size_b)),
+        beta,
+        output,
+        num_threads,
+        order,
+        kernel: Kernel::Complex(ffi::cTensorTranspose, conj),
     }
-    let total_b = total_elements(outer_size_b)?;
-    if output.len() < total_b {
-        return Err(Error::BufferSizeMismatch {
-            expected: total_b,
-            actual: output.len(),
-        });
-    }
-
-    let Some(dims) = hptt_dims(perm, shape, Some((outer_size_a, outer_size_b)), num_threads)?
-    else {
-        return Ok(());
-    };
-
-    // SAFETY: every array in `dims` has `dims.dim` elements, and both buffers were
-    // checked above to hold the elements that the sizes describe.
-    unsafe {
-        ffi::cTensorTranspose(
-            dims.perm.as_ptr(),
-            dims.dim,
-            alpha,
-            conj,
-            input.as_ptr(),
-            dims.shape.as_ptr(),
-            optional_ptr(&dims.outer_a),
-            beta,
-            output.as_mut_ptr(),
-            optional_ptr(&dims.outer_b),
-            dims.num_threads,
-            order.to_hptt_flag(),
-        );
-    }
-
-    Ok(())
+    .run()
 }
 
 /// Transpose a double-precision complex (Complex64) tensor
@@ -676,46 +631,19 @@ pub fn transpose_c64(
     conj: bool,
     order: MemoryOrder,
 ) -> Result<()> {
-    validate_permutation(perm, shape)?;
-
-    let total = total_elements(shape)?;
-    if input.len() != total {
-        return Err(Error::BufferSizeMismatch {
-            expected: total,
-            actual: input.len(),
-        });
+    Transpose {
+        perm,
+        alpha,
+        input,
+        shape,
+        outer: None,
+        beta,
+        output,
+        num_threads,
+        order,
+        kernel: Kernel::Complex(ffi::zTensorTranspose, conj),
     }
-    if output.len() != total {
-        return Err(Error::BufferSizeMismatch {
-            expected: total,
-            actual: output.len(),
-        });
-    }
-
-    let Some(dims) = hptt_dims(perm, shape, None, num_threads)? else {
-        return Ok(());
-    };
-
-    // SAFETY: every array in `dims` has `dims.dim` elements, and both buffers were
-    // checked above to hold the elements that the sizes describe.
-    unsafe {
-        ffi::zTensorTranspose(
-            dims.perm.as_ptr(),
-            dims.dim,
-            alpha,
-            conj,
-            input.as_ptr(),
-            dims.shape.as_ptr(),
-            std::ptr::null(),
-            beta,
-            output.as_mut_ptr(),
-            std::ptr::null(),
-            dims.num_threads,
-            order.to_hptt_flag(),
-        );
-    }
-
-    Ok(())
+    .run()
 }
 
 /// Transpose a sub-tensor of a double-precision complex (Complex64) tensor
@@ -734,52 +662,19 @@ pub fn transpose_c64_sub(
     conj: bool,
     order: MemoryOrder,
 ) -> Result<()> {
-    validate_permutation(perm, shape)?;
-    let ndim = shape.len();
-    validate_outer_size(outer_size_a, shape, ndim)?;
-    let permuted_shape: Vec<usize> = perm.iter().map(|&p| shape[p]).collect();
-    validate_outer_size(outer_size_b, &permuted_shape, ndim)?;
-
-    let total_a = total_elements(outer_size_a)?;
-    if input.len() < total_a {
-        return Err(Error::BufferSizeMismatch {
-            expected: total_a,
-            actual: input.len(),
-        });
+    Transpose {
+        perm,
+        alpha,
+        input,
+        shape,
+        outer: Some((outer_size_a, outer_size_b)),
+        beta,
+        output,
+        num_threads,
+        order,
+        kernel: Kernel::Complex(ffi::zTensorTranspose, conj),
     }
-    let total_b = total_elements(outer_size_b)?;
-    if output.len() < total_b {
-        return Err(Error::BufferSizeMismatch {
-            expected: total_b,
-            actual: output.len(),
-        });
-    }
-
-    let Some(dims) = hptt_dims(perm, shape, Some((outer_size_a, outer_size_b)), num_threads)?
-    else {
-        return Ok(());
-    };
-
-    // SAFETY: every array in `dims` has `dims.dim` elements, and both buffers were
-    // checked above to hold the elements that the sizes describe.
-    unsafe {
-        ffi::zTensorTranspose(
-            dims.perm.as_ptr(),
-            dims.dim,
-            alpha,
-            conj,
-            input.as_ptr(),
-            dims.shape.as_ptr(),
-            optional_ptr(&dims.outer_a),
-            beta,
-            output.as_mut_ptr(),
-            optional_ptr(&dims.outer_b),
-            dims.num_threads,
-            order.to_hptt_flag(),
-        );
-    }
-
-    Ok(())
+    .run()
 }
 
 #[cfg(test)]
@@ -1061,6 +956,26 @@ mod tests {
         order: MemoryOrder,
     }
 
+    /// A row-major call on one thread, without conjugation.
+    fn simple_call<'a, T>(
+        perm: &'a [usize],
+        shape: &'a [usize],
+        outer: Option<(&'a [usize], &'a [usize])>,
+        alpha: T,
+        beta: T,
+    ) -> Call<'a, T> {
+        Call {
+            perm,
+            shape,
+            outer,
+            alpha,
+            beta,
+            num_threads: 1,
+            conj: false,
+            order: MemoryOrder::RowMajor,
+        }
+    }
+
     /// One interface to the eight public functions. Real types ignore `im` and `conj`.
     trait Element: Copy + PartialEq + std::fmt::Debug {
         const COMPLEX: bool;
@@ -1130,29 +1045,25 @@ mod tests {
     #[test]
     fn zero_extent_writes_nothing() {
         fn check<T: Element>() {
-            let call = |perm, shape, outer| Call {
-                perm,
-                shape,
-                outer,
-                alpha: T::new(2.0, 0.0),
-                beta: T::new(5.0, 0.0),
-                num_threads: 1,
-                conj: false,
-                order: MemoryOrder::RowMajor,
-            };
+            const MAX: usize = i32::MAX as usize;
+            let (alpha, beta) = (T::new(2.0, 0.0), T::new(5.0, 0.0));
             for (perm, shape) in [
                 (&[0][..], &[0][..]),
                 (&[1, 0], &[0, 3]),
                 (&[1, 0], &[3, 0]),
                 (&[2, 0, 1], &[2, 0, 3]),
+                // The extents before the 0 overflow usize when multiplied.
+                (&[3, 2, 1, 0], &[MAX, MAX, MAX, 0]),
             ] {
-                assert_eq!(T::transpose(&call(perm, shape, None), &[], &mut []), Ok(()));
+                let call = simple_call(perm, shape, None, alpha, beta);
+                assert_eq!(T::transpose(&call, &[], &mut []), Ok(()));
             }
 
             let input = [T::new(3.0, 0.0); 20];
             let mut output = [T::new(7.0, 0.0); 8];
-            let sub = call(&[1, 0], &[0, 3], Some((&[4, 5], &[4, 2])));
-            assert_eq!(T::transpose(&sub, &input, &mut output), Ok(()));
+            let outer = Some((&[4, 5][..], &[4, 2][..]));
+            let call = simple_call(&[1, 0], &[0, 3], outer, alpha, beta);
+            assert_eq!(T::transpose(&call, &input, &mut output), Ok(()));
             assert_eq!(output, [T::new(7.0, 0.0); 8]);
         }
         for_each_element!(check);
@@ -1200,16 +1111,7 @@ mod tests {
     fn rank_zero_with_zero_beta_ignores_the_old_output() {
         fn check<T: Element>() {
             for outer in [None, Some((&[][..], &[][..]))] {
-                let call = Call {
-                    perm: &[],
-                    shape: &[],
-                    outer,
-                    alpha: T::new(2.0, 0.0),
-                    beta: T::new(0.0, 0.0),
-                    num_threads: 1,
-                    conj: false,
-                    order: MemoryOrder::RowMajor,
-                };
+                let call = simple_call(&[], &[], outer, T::new(2.0, 0.0), T::new(0.0, 0.0));
                 let mut output = [T::new(f32::NAN, f32::NAN)];
                 assert_eq!(
                     T::transpose(&call, &[T::new(3.0, 4.0)], &mut output),
@@ -1229,21 +1131,23 @@ mod tests {
             shape: &[usize],
             outer: Outer,
             num_threads: usize,
-            (input_len, output_len): (usize, usize),
+            lengths: (usize, usize),
             expected: Error,
         ) {
-            let call = Call {
-                perm,
-                shape,
-                outer,
-                alpha: 1.0,
-                beta: 0.0,
-                num_threads,
-                conj: false,
-                order: MemoryOrder::RowMajor,
-            };
-            let result = f64::transpose(&call, &vec![1.0; input_len], &mut vec![0.0; output_len]);
-            assert_eq!(result, Err(expected));
+            type Args<'a> = (&'a [usize], &'a [usize], Outer<'a>, usize);
+            fn run<T: Element>(args: Args, (input_len, output_len): (usize, usize)) -> Result<()> {
+                let (perm, shape, outer, num_threads) = args;
+                let (one, zero) = (T::new(1.0, 0.0), T::new(0.0, 0.0));
+                let call = Call {
+                    num_threads,
+                    ..simple_call(perm, shape, outer, one, zero)
+                };
+                T::transpose(&call, &vec![one; input_len], &mut vec![zero; output_len])
+            }
+            for run in [run::<f32>, run::<f64>, run::<Complex32>, run::<Complex64>] {
+                let result = run((perm, shape, outer, num_threads), lengths);
+                assert_eq!(result, Err(expected.clone()));
+            }
         }
         let size = |expected, actual| Error::BufferSizeMismatch { expected, actual };
         let range = |field, value| Error::ValueOutOfRange { field, value };
@@ -1316,31 +1220,70 @@ mod tests {
     }
 
     #[test]
+    fn dense_tensor_moves_every_element() {
+        fn check<T: Element>() {
+            let at = |x: f32| T::new(x, 0.0);
+            let input = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0].map(at);
+            for (order, expected) in [
+                // [[1, 2, 3], [4, 5, 6]] becomes [[1, 4], [2, 5], [3, 6]]
+                (MemoryOrder::RowMajor, [1.0, 4.0, 2.0, 5.0, 3.0, 6.0]),
+                // [[1, 3, 5], [2, 4, 6]] becomes [[1, 2], [3, 4], [5, 6]]
+                (MemoryOrder::ColumnMajor, [1.0, 3.0, 5.0, 2.0, 4.0, 6.0]),
+            ] {
+                let call = Call {
+                    order,
+                    ..simple_call(&[1, 0], &[2, 3], None, at(1.0), at(0.0))
+                };
+                let mut output = [at(-1.0); 6];
+                assert_eq!(T::transpose(&call, &input, &mut output), Ok(()));
+                assert_eq!(output, expected.map(at));
+            }
+        }
+        for_each_element!(check);
+    }
+
+    #[test]
+    fn output_outer_size_is_checked_against_the_permuted_shape() {
+        let check = |outer_b: &[usize], expected: Error| {
+            let outer = Some((&[2, 3][..], outer_b));
+            let call = simple_call(&[1, 0], &[2, 3], outer, 1.0, 0.0);
+            let result = f64::transpose(&call, &[1.0; 6], &mut [0.0; 24]);
+            assert_eq!(result, Err(expected));
+        };
+        // The permuted shape is [3, 2].
+        let too_small = |dim, outer_size, shape_size| Error::OuterSizeTooSmall {
+            dim,
+            outer_size,
+            shape_size,
+        };
+        check(&[2, 3], too_small(0, 2, 3));
+        check(&[3, 1], too_small(1, 1, 2));
+        let length = Error::OuterSizeLengthMismatch {
+            expected: 2,
+            actual: 3,
+        };
+        check(&[3, 2, 4], length);
+    }
+
+    #[test]
     fn padded_sub_tensor_uses_both_outer_sizes() {
         fn check<T: Element>() {
             let at = |x: f32| T::new(x, 0.0);
-            // [[1, 2, 3], [4, 5, 6]] inside a 4x5 allocation; 9 marks the padding
-            let mut input = [at(9.0); 20];
+            // [[1, 2, 3], [4, 5, 6]] inside a 4x5 allocation; 9 marks the padding.
+            // Both buffers are longer than their allocations.
+            let mut input = [at(9.0); 21];
             for (row, values) in [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]].iter().enumerate() {
                 for (col, &x) in values.iter().enumerate() {
                     input[row * 5 + col] = at(x);
                 }
             }
-            let mut output = [at(-1.0); 20];
-            let call = Call {
-                perm: &[1, 0],
-                shape: &[2, 3],
-                outer: Some((&[4, 5], &[5, 4])),
-                alpha: at(1.0),
-                beta: at(0.0),
-                num_threads: 1,
-                conj: false,
-                order: MemoryOrder::RowMajor,
-            };
+            let mut output = [at(-1.0); 22];
+            let outer = Some((&[4, 5][..], &[5, 4][..]));
+            let call = simple_call(&[1, 0], &[2, 3], outer, at(1.0), at(0.0));
             assert_eq!(T::transpose(&call, &input, &mut output), Ok(()));
 
             // [[1, 4], [2, 5], [3, 6]] inside a 5x4 allocation
-            let mut expected = [at(-1.0); 20];
+            let mut expected = [at(-1.0); 22];
             for (row, values) in [[1.0, 4.0], [2.0, 5.0], [3.0, 6.0]].iter().enumerate() {
                 for (col, &x) in values.iter().enumerate() {
                     expected[row * 4 + col] = at(x);
