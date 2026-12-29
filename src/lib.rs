@@ -372,9 +372,9 @@ impl<T> Transpose<'_, T> {
 
         // SAFETY: every array in `dims` has `dims.dim` elements, and both buffers were
         // checked above to hold the elements that the sizes describe.
-        // FIXME: HPTT overflows 32-bit integers when the tensor or a padded allocation has
-        // more than `i32::MAX` elements, and can then access memory outside the buffers, so
-        // these checks are not sufficient:
+        // FIXME: HPTT can overflow 32-bit integers when the tensor or a padded allocation has
+        // more than `i32::MAX` elements, and then access memory outside the buffers, so these
+        // checks are not sufficient:
         // https://github.com/ultimatile/hptt-rs/issues/5
         unsafe {
             match self.kernel {
@@ -1299,8 +1299,8 @@ mod tests {
         for_each_element!(check);
     }
 
-    /// One call compared with direct evaluation. Without padding it goes to the function
-    /// without outer sizes.
+    /// One call compared with direct evaluation. If `padded` is false, it goes to the function
+    /// without outer sizes, and `outer_a` and `outer_b` are the extents of the tensors.
     #[derive(Debug)]
     struct Case {
         perm: Vec<usize>,
@@ -1315,7 +1315,7 @@ mod tests {
     }
 
     impl Case {
-        /// A padded column-major call on one thread.
+        /// A padded column-major call on one thread, with conjugation and a nonzero `beta`.
         fn padded(perm: &[usize], shape: &[usize], outer_a: &[usize], outer_b: &[usize]) -> Self {
             Case {
                 perm: perm.to_vec(),
@@ -1360,11 +1360,13 @@ mod tests {
         strides
     }
 
-    /// Compare a call with `alpha * A + beta * B` evaluated element by element. The rest of
-    /// the output allocation and a margin on both sides of it must keep their values.
+    /// Compare a call with `alpha * A + beta * B` evaluated element by element, where `A` is
+    /// conjugated if `conj` is set. The rest of the output allocation and a margin on both
+    /// sides of it must keep their values.
     ///
     /// The elements of the tensors are small integers, so the results are exact. The rest of
-    /// the input is NaN, so that reading it gives a wrong result.
+    /// the input is NaN, and so are the old elements of the output if `beta` is 0, so that
+    /// reading them gives a wrong result.
     fn assert_matches_direct_evaluation<T: Element>(case: &Case) {
         const MARGIN: usize = 4096;
         let len_a: usize = case.outer_a.iter().product();
@@ -1430,8 +1432,7 @@ mod tests {
         assert!(output == expected, "wrong output for {element}: {case:?}");
     }
 
-    #[test]
-    fn fixed_sub_tensors_match_direct_evaluation() {
+    fn fixed_sub_tensors() -> Vec<Case> {
         // Extent 63 is not a multiple of HPTT's block for any element type (32, 16 or 8
         // elements). The rest is split into a half block, a quarter block and single elements.
         let (small, large) = (&[64, 63][..], &[65, 64][..]);
@@ -1451,7 +1452,7 @@ mod tests {
             }
         }
 
-        let cases = [
+        vec![
             Case::padded(&[0, 2, 1], &[2, 2, 2], &[2, 2, 2], &[3, 2, 2]),
             Case::padded(&[3, 2, 1, 0], &[1, 7, 9, 1], &[1, 9, 9, 2], &[1, 10, 9, 2]),
             Case::padded(&[1, 0], &[63, 63], small, large),
@@ -1462,13 +1463,17 @@ mod tests {
             Case::padded(&[1, 0, 2], &[1, 63, 3], &[1, 63, 10], &[63, 2, 3]),
             Case::padded(&[1, 0, 2], &[63, 1, 3], &[63, 2, 3], &[1, 63, 10]),
             Case::padded(&reversed, &shape, &outer_a, &outer_b),
-        ];
-        for case in &cases {
-            assert_matches_direct_evaluation::<f32>(case);
-            assert_matches_direct_evaluation::<f64>(case);
-            assert_matches_direct_evaluation::<Complex32>(case);
-            assert_matches_direct_evaluation::<Complex64>(case);
+        ]
+    }
+
+    #[test]
+    fn fixed_sub_tensors_match_direct_evaluation() {
+        fn check<T: Element>() {
+            for case in fixed_sub_tensors() {
+                assert_matches_direct_evaluation::<T>(&case);
+            }
         }
+        for_each_element!(check);
     }
 
     /// Xorshift generator, so that every run draws the same cases.
