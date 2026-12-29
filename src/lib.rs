@@ -372,9 +372,10 @@ impl<T> Transpose<'_, T> {
 
         // SAFETY: every array in `dims` has `dims.dim` elements, and both buffers were
         // checked above to hold the elements that the sizes describe.
-        // FIXME: HPTT still accesses memory outside the buffers for some padded calls
-        // with an extent of 1, so these checks are not sufficient:
-        // https://github.com/ultimatile/hptt-rs/issues/3
+        // FIXME: HPTT can overflow 32-bit integers when the tensor or a padded allocation has
+        // more than `i32::MAX` elements, and then access memory outside the buffers, so these
+        // checks are not sufficient:
+        // https://github.com/ultimatile/hptt-rs/issues/5
         unsafe {
             match self.kernel {
                 Kernel::Real(transpose) => transpose(
@@ -680,6 +681,8 @@ pub fn transpose_c64_sub(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cmp::Ordering;
+    use std::ops::{Add, Mul};
 
     #[test]
     fn test_validate_permutation() {
@@ -977,7 +980,9 @@ mod tests {
     }
 
     /// One interface to the eight public functions. Real types ignore `im` and `conj`.
-    trait Element: Copy + PartialEq + std::fmt::Debug {
+    trait Element:
+        Copy + PartialEq + std::fmt::Debug + Add<Output = Self> + Mul<Output = Self>
+    {
         const COMPLEX: bool;
         fn new(re: f32, im: f32) -> Self;
         fn transpose(call: &Call<Self>, input: &[Self], output: &mut [Self]) -> Result<()>;
@@ -1290,6 +1295,275 @@ mod tests {
                 }
             }
             assert_eq!(output, expected);
+        }
+        for_each_element!(check);
+    }
+
+    /// One call compared with direct evaluation. If `padded` is false, it goes to the function
+    /// without outer sizes, and `outer_a` and `outer_b` are the extents of the tensors.
+    #[derive(Debug)]
+    struct Case {
+        perm: Vec<usize>,
+        shape: Vec<usize>,
+        outer_a: Vec<usize>,
+        outer_b: Vec<usize>,
+        padded: bool,
+        num_threads: usize,
+        conj: bool,
+        beta_is_zero: bool,
+        order: MemoryOrder,
+    }
+
+    impl Case {
+        /// A padded column-major call on one thread, with conjugation and a nonzero `beta`.
+        fn padded(perm: &[usize], shape: &[usize], outer_a: &[usize], outer_b: &[usize]) -> Self {
+            Case {
+                perm: perm.to_vec(),
+                shape: shape.to_vec(),
+                outer_a: outer_a.to_vec(),
+                outer_b: outer_b.to_vec(),
+                padded: true,
+                num_threads: 1,
+                conj: true,
+                beta_is_zero: false,
+                order: MemoryOrder::ColumnMajor,
+            }
+        }
+
+        /// Whether two of the indices that HPTT keeps have stride 1 in the same tensor.
+        /// HPTT drops an index of extent 1 that is padded in neither tensor.
+        fn shares_unit_stride(&self) -> bool {
+            let strides_a = strides(&self.outer_a, self.order);
+            let strides_b = strides(&self.outer_b, self.order);
+            let kept: Vec<(usize, usize)> = (0..self.perm.len())
+                .map(|pos| (self.perm[pos], pos))
+                .filter(|&(i, pos)| {
+                    (self.shape[i], self.outer_a[i], self.outer_b[pos]) != (1, 1, 1)
+                })
+                .collect();
+            kept.iter().filter(|&&(i, _)| strides_a[i] == 1).count() > 1
+                || kept.iter().filter(|&&(_, pos)| strides_b[pos] == 1).count() > 1
+        }
+    }
+
+    fn strides(extents: &[usize], order: MemoryOrder) -> Vec<usize> {
+        let mut strides = vec![1; extents.len()];
+        let mut stride = 1;
+        for k in 0..extents.len() {
+            let i = match order {
+                MemoryOrder::ColumnMajor => k,
+                MemoryOrder::RowMajor => extents.len() - 1 - k,
+            };
+            strides[i] = stride;
+            stride *= extents[i];
+        }
+        strides
+    }
+
+    /// Compare a call with `alpha * A + beta * B` evaluated element by element, where `A` is
+    /// conjugated if `conj` is set. The rest of the output allocation and a margin on both
+    /// sides of it must keep their values.
+    ///
+    /// The elements of the tensors are small integers, so the results are exact. The rest of
+    /// the input is NaN, and so are the old elements of the output if `beta` is 0, so that
+    /// reading them gives a wrong result.
+    fn assert_matches_direct_evaluation<T: Element>(case: &Case) {
+        const MARGIN: usize = 4096;
+        let len_a: usize = case.outer_a.iter().product();
+        let len_b: usize = case.outer_b.iter().product();
+        let strides_a = strides(&case.outer_a, case.order);
+        let strides_b = strides(&case.outer_b, case.order);
+        let nan = T::new(f32::NAN, f32::NAN);
+        let alpha = T::new(2.0, 1.0);
+        let beta = match case.beta_is_zero {
+            true => T::new(0.0, 0.0),
+            false => T::new(3.0, 1.0),
+        };
+
+        let mut input = vec![nan; len_a + 2 * MARGIN];
+        let mut output = vec![T::new(-7.0, -7.0); len_b + 2 * MARGIN];
+        let mut expected = output.clone();
+        let mut index = vec![0; case.shape.len()];
+        for n in 0..case.shape.iter().product() {
+            let a: usize = index.iter().zip(&strides_a).map(|(i, s)| i * s).sum();
+            let b: usize = case
+                .perm
+                .iter()
+                .zip(&strides_b)
+                .map(|(&p, s)| index[p] * s)
+                .sum();
+            let (re, im) = ((n % 1009 + 1) as f32, (n % 97) as f32);
+            input[MARGIN + a] = T::new(re, im);
+            let scaled = alpha * T::new(re, if case.conj { -im } else { im });
+            (output[MARGIN + b], expected[MARGIN + b]) = if case.beta_is_zero {
+                (nan, scaled)
+            } else {
+                let old = T::new((n % 89) as f32, 5.0);
+                (old, scaled + beta * old)
+            };
+            for (i, &extent) in index.iter_mut().zip(&case.shape) {
+                *i += 1;
+                if *i < extent {
+                    break;
+                }
+                *i = 0;
+            }
+        }
+
+        let call = Call {
+            perm: &case.perm,
+            shape: &case.shape,
+            outer: case
+                .padded
+                .then_some((&case.outer_a[..], &case.outer_b[..])),
+            alpha,
+            beta,
+            num_threads: case.num_threads,
+            conj: case.conj,
+            order: case.order,
+        };
+        let result = T::transpose(
+            &call,
+            &input[MARGIN..][..len_a],
+            &mut output[MARGIN..][..len_b],
+        );
+        assert_eq!(result, Ok(()));
+        let element = std::any::type_name::<T>();
+        assert!(output == expected, "wrong output for {element}: {case:?}");
+    }
+
+    fn fixed_sub_tensors() -> Vec<Case> {
+        // Extent 63 is not a multiple of HPTT's block for any element type (32, 16 or 8
+        // elements). The rest is split into a half block, a quarter block and single elements.
+        let (small, large) = (&[64, 63][..], &[65, 64][..]);
+        let (small_3d, large_3d) = (&[64, 2, 63][..], &[65, 3, 63][..]);
+
+        // Reversing 32 indices, where each of the 30 of extent 1 is padded in one tensor only,
+        // makes HPTT keep all of them. Both allocations have the same size.
+        let reversed: Vec<usize> = (0..32).rev().collect();
+        let mut shape = [1; 32];
+        (shape[0], shape[31]) = (3, 5);
+        let (mut outer_a, mut outer_b) = (shape, shape);
+        outer_b.reverse();
+        for i in 1..31 {
+            match i % 2 {
+                0 => outer_b[31 - i] = 2,
+                _ => outer_a[i] = 2,
+            }
+        }
+
+        vec![
+            Case::padded(&[0, 2, 1], &[2, 2, 2], &[2, 2, 2], &[3, 2, 2]),
+            Case::padded(&[3, 2, 1, 0], &[1, 7, 9, 1], &[1, 9, 9, 2], &[1, 10, 9, 2]),
+            Case::padded(&[1, 0], &[63, 63], small, large),
+            Case::padded(&[1, 0], &[63, 63], large, small),
+            Case::padded(&[2, 1, 0], &[63, 2, 63], small_3d, large_3d),
+            Case::padded(&[2, 1, 0], &[63, 2, 63], large_3d, small_3d),
+            // Two indices have stride 1 in the input, or in the output.
+            Case::padded(&[1, 0, 2], &[1, 63, 3], &[1, 63, 10], &[63, 2, 3]),
+            Case::padded(&[1, 0, 2], &[63, 1, 3], &[63, 2, 3], &[1, 63, 10]),
+            Case::padded(&reversed, &shape, &outer_a, &outer_b),
+        ]
+    }
+
+    #[test]
+    fn fixed_sub_tensors_match_direct_evaluation() {
+        fn check<T: Element>() {
+            for case in fixed_sub_tensors() {
+                assert_matches_direct_evaluation::<T>(&case);
+            }
+        }
+        for_each_element!(check);
+    }
+
+    /// Xorshift generator, so that every run draws the same cases.
+    struct Rng(u64);
+
+    impl Rng {
+        fn range(&mut self, low: usize, high: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            low + (self.0 >> 32) as usize % (high - low + 1)
+        }
+
+        fn flip(&mut self) -> bool {
+            self.range(0, 1) == 1
+        }
+
+        fn case(&mut self, padded: bool) -> Case {
+            const MAX_LEN: usize = 8000;
+            loop {
+                let ndim = self.range(1, 6);
+                let shape: Vec<usize> = (0..ndim)
+                    .map(|_| match self.range(0, 5) {
+                        0 | 1 => 1,
+                        2..=4 => self.range(2, 5),
+                        _ => self.range(6, 70),
+                    })
+                    .collect();
+                let mut perm: Vec<usize> = (0..ndim).collect();
+                for i in (1..ndim).rev() {
+                    perm.swap(i, self.range(0, i));
+                }
+                let mut pad = |extent: usize| match padded && self.flip() {
+                    true => extent + self.range(1, 3),
+                    false => extent,
+                };
+                let outer_a: Vec<usize> = shape.iter().map(|&n| pad(n)).collect();
+                let outer_b: Vec<usize> = perm.iter().map(|&p| pad(shape[p])).collect();
+                if [&outer_a, &outer_b]
+                    .iter()
+                    .any(|o| o.iter().product::<usize>() > MAX_LEN)
+                {
+                    continue;
+                }
+                return Case {
+                    perm,
+                    shape,
+                    outer_a,
+                    outer_b,
+                    padded,
+                    num_threads: if self.flip() { 1 } else { self.range(2, 6) },
+                    conj: self.flip(),
+                    beta_is_zero: self.flip(),
+                    order: ORDERS[self.range(0, 1)],
+                };
+            }
+        }
+    }
+
+    #[test]
+    fn random_sub_tensors_match_direct_evaluation() {
+        fn check<T: Element>() {
+            let mut rng = Rng(3);
+            let (mut sizes, mut shared) = (Vec::new(), 0);
+            for _ in 0..500 {
+                let case = rng.case(true);
+                let len = |outer: &[usize]| outer.iter().product::<usize>();
+                sizes.push(len(&case.outer_b).cmp(&len(&case.outer_a)));
+                shared += usize::from(case.shares_unit_stride());
+                assert_matches_direct_evaluation::<T>(&case);
+            }
+            // HPTT orders its loops differently for each of these.
+            for size in [Ordering::Less, Ordering::Equal, Ordering::Greater] {
+                assert!(
+                    sizes.contains(&size),
+                    "no case with {size:?} output allocation"
+                );
+            }
+            assert!(shared > 0, "no case with a shared unit stride");
+        }
+        for_each_element!(check);
+    }
+
+    #[test]
+    fn random_dense_tensors_match_direct_evaluation() {
+        fn check<T: Element>() {
+            let mut rng = Rng(4);
+            for _ in 0..500 {
+                assert_matches_direct_evaluation::<T>(&rng.case(false));
+            }
         }
         for_each_element!(check);
     }
