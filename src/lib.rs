@@ -205,6 +205,83 @@ fn validate_num_threads(num_threads: usize) -> Result<c_int> {
     usize_to_c_int(num_threads, "num_threads")
 }
 
+/// Dimension arguments of one HPTT call.
+///
+/// Every array has `dim` elements, and `dim` and every extent are at least 1.
+#[derive(Debug, PartialEq, Eq)]
+struct HpttDims {
+    perm: Vec<c_int>,
+    shape: Vec<c_int>,
+    outer_a: Option<Vec<c_int>>,
+    outer_b: Option<Vec<c_int>>,
+    dim: c_int,
+    num_threads: c_int,
+}
+
+/// Convert validated dimension arguments for HPTT; `None` means there is no element to write.
+///
+/// HPTT's `Transpose::verifyParameter` calls `exit(-1)` for `dim < 1` and for an extent
+/// below 1, so neither may reach it. A rank-0 tensor is passed as shape `[1]`, which has
+/// the same single element.
+fn hptt_dims(
+    perm: &[usize],
+    shape: &[usize],
+    outer: Option<(&[usize], &[usize])>,
+    num_threads: usize,
+) -> Result<Option<HpttDims>> {
+    let perm_c = usize_slice_to_c_int_vec(perm, "perm element")?;
+    let shape_c = usize_slice_to_c_int_vec(shape, "shape element")?;
+    let (outer_a, outer_b) = match outer {
+        Some((a, b)) => (
+            Some(usize_slice_to_c_int_vec(a, "outer_size_a element")?),
+            Some(usize_slice_to_c_int_vec(b, "outer_size_b element")?),
+        ),
+        None => (None, None),
+    };
+    let dim = usize_to_c_int(shape.len(), "shape length")?;
+    let num_threads = validate_num_threads(num_threads)?;
+
+    if shape.contains(&0) {
+        return Ok(None);
+    }
+
+    let dims = if shape.is_empty() {
+        HpttDims {
+            perm: vec![0],
+            shape: vec![1],
+            outer_a: outer_a.map(|_| vec![1]),
+            outer_b: outer_b.map(|_| vec![1]),
+            dim: 1,
+            num_threads,
+        }
+    } else {
+        HpttDims {
+            perm: perm_c,
+            shape: shape_c,
+            outer_a,
+            outer_b,
+            dim,
+            num_threads,
+        }
+    };
+
+    let len = dims.shape.len();
+    assert!(len >= 1 && dims.dim as usize == len && dims.perm.len() == len);
+    for extents in [
+        Some(&dims.shape),
+        dims.outer_a.as_ref(),
+        dims.outer_b.as_ref(),
+    ] {
+        assert!(extents.is_none_or(|e| e.len() == len && e.iter().all(|&n| n >= 1)));
+    }
+    Ok(Some(dims))
+}
+
+/// Pointer to the array, or null, which HPTT reads as "no outer size".
+fn optional_ptr(values: &Option<Vec<c_int>>) -> *const c_int {
+    values.as_ref().map_or(std::ptr::null(), |v| v.as_ptr())
+}
+
 /// Transpose a double-precision (f64) tensor
 ///
 /// Performs the operation: `B[perm] = alpha * A + beta * B[perm]`
@@ -219,6 +296,12 @@ fn validate_num_threads(num_threads: usize) -> Result<c_int> {
 /// * `output` - Output tensor buffer (must be pre-allocated)
 /// * `num_threads` - Number of OpenMP threads (must be >= 1; 0 is rejected)
 /// * `order` - Memory layout order (row-major or column-major)
+///
+/// # Rank 0 and zero extents
+///
+/// An empty `shape` is a rank-0 tensor, whose single element is transposed like any other.
+/// If an extent in `shape` is 0, there is no element to write: once the arguments pass the
+/// checks below, the call returns `Ok(())` and leaves `output` unchanged.
 ///
 /// # Errors
 ///
@@ -253,24 +336,24 @@ pub fn transpose_f64(
         });
     }
 
-    // Convert to i32 for C API
-    let perm_i32 = usize_slice_to_c_int_vec(perm, "perm element")?;
-    let shape_i32 = usize_slice_to_c_int_vec(shape, "shape element")?;
-    let dim = usize_to_c_int(shape.len(), "shape length")?;
-    let num_threads = validate_num_threads(num_threads)?;
+    let Some(dims) = hptt_dims(perm, shape, None, num_threads)? else {
+        return Ok(());
+    };
 
+    // SAFETY: every array in `dims` has `dims.dim` elements, and both buffers were
+    // checked above to hold the elements that the sizes describe.
     unsafe {
         ffi::dTensorTranspose(
-            perm_i32.as_ptr(),
-            dim,
+            dims.perm.as_ptr(),
+            dims.dim,
             alpha,
             input.as_ptr(),
-            shape_i32.as_ptr(),
+            dims.shape.as_ptr(),
             std::ptr::null(), // outerSizeA
             beta,
             output.as_mut_ptr(),
             std::ptr::null(), // outerSizeB
-            num_threads,
+            dims.num_threads,
             order.to_hptt_flag(),
         );
     }
@@ -317,25 +400,25 @@ pub fn transpose_f64_sub(
         });
     }
 
-    let perm_i32 = usize_slice_to_c_int_vec(perm, "perm element")?;
-    let shape_i32 = usize_slice_to_c_int_vec(shape, "shape element")?;
-    let outer_a_i32 = usize_slice_to_c_int_vec(outer_size_a, "outer_size_a element")?;
-    let outer_b_i32 = usize_slice_to_c_int_vec(outer_size_b, "outer_size_b element")?;
-    let dim = usize_to_c_int(ndim, "shape length")?;
-    let num_threads = validate_num_threads(num_threads)?;
+    let Some(dims) = hptt_dims(perm, shape, Some((outer_size_a, outer_size_b)), num_threads)?
+    else {
+        return Ok(());
+    };
 
+    // SAFETY: every array in `dims` has `dims.dim` elements, and both buffers were
+    // checked above to hold the elements that the sizes describe.
     unsafe {
         ffi::dTensorTranspose(
-            perm_i32.as_ptr(),
-            dim,
+            dims.perm.as_ptr(),
+            dims.dim,
             alpha,
             input.as_ptr(),
-            shape_i32.as_ptr(),
-            outer_a_i32.as_ptr(),
+            dims.shape.as_ptr(),
+            optional_ptr(&dims.outer_a),
             beta,
             output.as_mut_ptr(),
-            outer_b_i32.as_ptr(),
-            num_threads,
+            optional_ptr(&dims.outer_b),
+            dims.num_threads,
             order.to_hptt_flag(),
         );
     }
@@ -372,23 +455,24 @@ pub fn transpose_f32(
         });
     }
 
-    let perm_i32 = usize_slice_to_c_int_vec(perm, "perm element")?;
-    let shape_i32 = usize_slice_to_c_int_vec(shape, "shape element")?;
-    let dim = usize_to_c_int(shape.len(), "shape length")?;
-    let num_threads = validate_num_threads(num_threads)?;
+    let Some(dims) = hptt_dims(perm, shape, None, num_threads)? else {
+        return Ok(());
+    };
 
+    // SAFETY: every array in `dims` has `dims.dim` elements, and both buffers were
+    // checked above to hold the elements that the sizes describe.
     unsafe {
         ffi::sTensorTranspose(
-            perm_i32.as_ptr(),
-            dim,
+            dims.perm.as_ptr(),
+            dims.dim,
             alpha,
             input.as_ptr(),
-            shape_i32.as_ptr(),
+            dims.shape.as_ptr(),
             std::ptr::null(),
             beta,
             output.as_mut_ptr(),
             std::ptr::null(),
-            num_threads,
+            dims.num_threads,
             order.to_hptt_flag(),
         );
     }
@@ -432,25 +516,25 @@ pub fn transpose_f32_sub(
         });
     }
 
-    let perm_i32 = usize_slice_to_c_int_vec(perm, "perm element")?;
-    let shape_i32 = usize_slice_to_c_int_vec(shape, "shape element")?;
-    let outer_a_i32 = usize_slice_to_c_int_vec(outer_size_a, "outer_size_a element")?;
-    let outer_b_i32 = usize_slice_to_c_int_vec(outer_size_b, "outer_size_b element")?;
-    let dim = usize_to_c_int(ndim, "shape length")?;
-    let num_threads = validate_num_threads(num_threads)?;
+    let Some(dims) = hptt_dims(perm, shape, Some((outer_size_a, outer_size_b)), num_threads)?
+    else {
+        return Ok(());
+    };
 
+    // SAFETY: every array in `dims` has `dims.dim` elements, and both buffers were
+    // checked above to hold the elements that the sizes describe.
     unsafe {
         ffi::sTensorTranspose(
-            perm_i32.as_ptr(),
-            dim,
+            dims.perm.as_ptr(),
+            dims.dim,
             alpha,
             input.as_ptr(),
-            shape_i32.as_ptr(),
-            outer_a_i32.as_ptr(),
+            dims.shape.as_ptr(),
+            optional_ptr(&dims.outer_a),
             beta,
             output.as_mut_ptr(),
-            outer_b_i32.as_ptr(),
-            num_threads,
+            optional_ptr(&dims.outer_b),
+            dims.num_threads,
             order.to_hptt_flag(),
         );
     }
@@ -488,24 +572,25 @@ pub fn transpose_c32(
         });
     }
 
-    let perm_i32 = usize_slice_to_c_int_vec(perm, "perm element")?;
-    let shape_i32 = usize_slice_to_c_int_vec(shape, "shape element")?;
-    let dim = usize_to_c_int(shape.len(), "shape length")?;
-    let num_threads = validate_num_threads(num_threads)?;
+    let Some(dims) = hptt_dims(perm, shape, None, num_threads)? else {
+        return Ok(());
+    };
 
+    // SAFETY: every array in `dims` has `dims.dim` elements, and both buffers were
+    // checked above to hold the elements that the sizes describe.
     unsafe {
         ffi::cTensorTranspose(
-            perm_i32.as_ptr(),
-            dim,
+            dims.perm.as_ptr(),
+            dims.dim,
             alpha,
             conj,
             input.as_ptr(),
-            shape_i32.as_ptr(),
+            dims.shape.as_ptr(),
             std::ptr::null(),
             beta,
             output.as_mut_ptr(),
             std::ptr::null(),
-            num_threads,
+            dims.num_threads,
             order.to_hptt_flag(),
         );
     }
@@ -550,26 +635,26 @@ pub fn transpose_c32_sub(
         });
     }
 
-    let perm_i32 = usize_slice_to_c_int_vec(perm, "perm element")?;
-    let shape_i32 = usize_slice_to_c_int_vec(shape, "shape element")?;
-    let outer_a_i32 = usize_slice_to_c_int_vec(outer_size_a, "outer_size_a element")?;
-    let outer_b_i32 = usize_slice_to_c_int_vec(outer_size_b, "outer_size_b element")?;
-    let dim = usize_to_c_int(ndim, "shape length")?;
-    let num_threads = validate_num_threads(num_threads)?;
+    let Some(dims) = hptt_dims(perm, shape, Some((outer_size_a, outer_size_b)), num_threads)?
+    else {
+        return Ok(());
+    };
 
+    // SAFETY: every array in `dims` has `dims.dim` elements, and both buffers were
+    // checked above to hold the elements that the sizes describe.
     unsafe {
         ffi::cTensorTranspose(
-            perm_i32.as_ptr(),
-            dim,
+            dims.perm.as_ptr(),
+            dims.dim,
             alpha,
             conj,
             input.as_ptr(),
-            shape_i32.as_ptr(),
-            outer_a_i32.as_ptr(),
+            dims.shape.as_ptr(),
+            optional_ptr(&dims.outer_a),
             beta,
             output.as_mut_ptr(),
-            outer_b_i32.as_ptr(),
-            num_threads,
+            optional_ptr(&dims.outer_b),
+            dims.num_threads,
             order.to_hptt_flag(),
         );
     }
@@ -607,24 +692,25 @@ pub fn transpose_c64(
         });
     }
 
-    let perm_i32 = usize_slice_to_c_int_vec(perm, "perm element")?;
-    let shape_i32 = usize_slice_to_c_int_vec(shape, "shape element")?;
-    let dim = usize_to_c_int(shape.len(), "shape length")?;
-    let num_threads = validate_num_threads(num_threads)?;
+    let Some(dims) = hptt_dims(perm, shape, None, num_threads)? else {
+        return Ok(());
+    };
 
+    // SAFETY: every array in `dims` has `dims.dim` elements, and both buffers were
+    // checked above to hold the elements that the sizes describe.
     unsafe {
         ffi::zTensorTranspose(
-            perm_i32.as_ptr(),
-            dim,
+            dims.perm.as_ptr(),
+            dims.dim,
             alpha,
             conj,
             input.as_ptr(),
-            shape_i32.as_ptr(),
+            dims.shape.as_ptr(),
             std::ptr::null(),
             beta,
             output.as_mut_ptr(),
             std::ptr::null(),
-            num_threads,
+            dims.num_threads,
             order.to_hptt_flag(),
         );
     }
@@ -669,26 +755,26 @@ pub fn transpose_c64_sub(
         });
     }
 
-    let perm_i32 = usize_slice_to_c_int_vec(perm, "perm element")?;
-    let shape_i32 = usize_slice_to_c_int_vec(shape, "shape element")?;
-    let outer_a_i32 = usize_slice_to_c_int_vec(outer_size_a, "outer_size_a element")?;
-    let outer_b_i32 = usize_slice_to_c_int_vec(outer_size_b, "outer_size_b element")?;
-    let dim = usize_to_c_int(ndim, "shape length")?;
-    let num_threads = validate_num_threads(num_threads)?;
+    let Some(dims) = hptt_dims(perm, shape, Some((outer_size_a, outer_size_b)), num_threads)?
+    else {
+        return Ok(());
+    };
 
+    // SAFETY: every array in `dims` has `dims.dim` elements, and both buffers were
+    // checked above to hold the elements that the sizes describe.
     unsafe {
         ffi::zTensorTranspose(
-            perm_i32.as_ptr(),
-            dim,
+            dims.perm.as_ptr(),
+            dims.dim,
             alpha,
             conj,
             input.as_ptr(),
-            shape_i32.as_ptr(),
-            outer_a_i32.as_ptr(),
+            dims.shape.as_ptr(),
+            optional_ptr(&dims.outer_a),
             beta,
             output.as_mut_ptr(),
-            outer_b_i32.as_ptr(),
-            num_threads,
+            optional_ptr(&dims.outer_b),
+            dims.num_threads,
             order.to_hptt_flag(),
         );
     }
@@ -961,5 +1047,307 @@ mod tests {
                 actual: 3,
             })
         ));
+    }
+
+    /// Arguments of one transpose call; `outer` selects the `_sub` function.
+    struct Call<'a, T> {
+        perm: &'a [usize],
+        shape: &'a [usize],
+        outer: Option<(&'a [usize], &'a [usize])>,
+        alpha: T,
+        beta: T,
+        num_threads: usize,
+        conj: bool,
+        order: MemoryOrder,
+    }
+
+    /// One interface to the eight public functions. Real types ignore `im` and `conj`.
+    trait Element: Copy + PartialEq + std::fmt::Debug {
+        const COMPLEX: bool;
+        fn new(re: f32, im: f32) -> Self;
+        fn transpose(call: &Call<Self>, input: &[Self], output: &mut [Self]) -> Result<()>;
+    }
+
+    macro_rules! impl_element {
+        ($t:ty, $complex:expr, $new:expr, $full:ident, $sub:ident $(, $conj:ident)?) => {
+            impl Element for $t {
+                const COMPLEX: bool = $complex;
+                fn new(re: f32, im: f32) -> Self {
+                    $new(re, im)
+                }
+                fn transpose(c: &Call<Self>, input: &[Self], output: &mut [Self]) -> Result<()> {
+                    match c.outer {
+                        None => $full(
+                            c.perm, c.alpha, input, c.shape, c.beta, output,
+                            c.num_threads, $(c.$conj,)? c.order,
+                        ),
+                        Some((a, b)) => $sub(
+                            c.perm, c.alpha, input, c.shape, a, c.beta, output, b,
+                            c.num_threads, $(c.$conj,)? c.order,
+                        ),
+                    }
+                }
+            }
+        };
+    }
+    impl_element!(f32, false, |re, _| re, transpose_f32, transpose_f32_sub);
+    impl_element!(
+        f64,
+        false,
+        |re, _| f64::from(re),
+        transpose_f64,
+        transpose_f64_sub
+    );
+    impl_element!(
+        Complex32,
+        true,
+        Complex32::new,
+        transpose_c32,
+        transpose_c32_sub,
+        conj
+    );
+    impl_element!(
+        Complex64,
+        true,
+        |re, im| Complex64::new(f64::from(re), f64::from(im)),
+        transpose_c64,
+        transpose_c64_sub,
+        conj
+    );
+
+    /// Run a generic check for all four element types.
+    macro_rules! for_each_element {
+        ($check:ident) => {
+            $check::<f32>();
+            $check::<f64>();
+            $check::<Complex32>();
+            $check::<Complex64>();
+        };
+    }
+
+    const ORDERS: [MemoryOrder; 2] = [MemoryOrder::RowMajor, MemoryOrder::ColumnMajor];
+
+    #[test]
+    fn zero_extent_writes_nothing() {
+        fn check<T: Element>() {
+            let call = |perm, shape, outer| Call {
+                perm,
+                shape,
+                outer,
+                alpha: T::new(2.0, 0.0),
+                beta: T::new(5.0, 0.0),
+                num_threads: 1,
+                conj: false,
+                order: MemoryOrder::RowMajor,
+            };
+            for (perm, shape) in [
+                (&[0][..], &[0][..]),
+                (&[1, 0], &[0, 3]),
+                (&[1, 0], &[3, 0]),
+                (&[2, 0, 1], &[2, 0, 3]),
+            ] {
+                assert_eq!(T::transpose(&call(perm, shape, None), &[], &mut []), Ok(()));
+            }
+
+            let input = [T::new(3.0, 0.0); 20];
+            let mut output = [T::new(7.0, 0.0); 8];
+            let sub = call(&[1, 0], &[0, 3], Some((&[4, 5], &[4, 2])));
+            assert_eq!(T::transpose(&sub, &input, &mut output), Ok(()));
+            assert_eq!(output, [T::new(7.0, 0.0); 8]);
+        }
+        for_each_element!(check);
+    }
+
+    #[test]
+    fn rank_zero_transposes_its_single_element() {
+        fn check<T: Element>() {
+            for outer in [None, Some((&[][..], &[][..]))] {
+                for order in ORDERS {
+                    for num_threads in [1, 4] {
+                        for conj in [false, true] {
+                            let call = Call {
+                                perm: &[],
+                                shape: &[],
+                                outer,
+                                alpha: T::new(2.0, 3.0),
+                                beta: T::new(if T::COMPLEX { 0.0 } else { 5.0 }, 1.0),
+                                num_threads,
+                                conj,
+                                order,
+                            };
+                            let (input, initial, expected) = match (T::COMPLEX, conj) {
+                                // 2 * 3 + 5 * 7
+                                (false, _) => ((3.0, 0.0), (7.0, 0.0), (41.0, 0.0)),
+                                // (2+3i)(1+2i) + i(5+7i)
+                                (true, false) => ((1.0, 2.0), (5.0, 7.0), (-11.0, 12.0)),
+                                // (2+3i)(1-2i) + i(5+7i)
+                                (true, true) => ((1.0, 2.0), (5.0, 7.0), (1.0, 4.0)),
+                            };
+                            let mut output = [T::new(initial.0, initial.1)];
+                            let result =
+                                T::transpose(&call, &[T::new(input.0, input.1)], &mut output);
+                            assert_eq!(result, Ok(()));
+                            assert_eq!(output, [T::new(expected.0, expected.1)]);
+                        }
+                    }
+                }
+            }
+        }
+        for_each_element!(check);
+    }
+
+    #[test]
+    fn rank_zero_with_zero_beta_ignores_the_old_output() {
+        fn check<T: Element>() {
+            for outer in [None, Some((&[][..], &[][..]))] {
+                let call = Call {
+                    perm: &[],
+                    shape: &[],
+                    outer,
+                    alpha: T::new(2.0, 0.0),
+                    beta: T::new(0.0, 0.0),
+                    num_threads: 1,
+                    conj: false,
+                    order: MemoryOrder::RowMajor,
+                };
+                let mut output = [T::new(f32::NAN, f32::NAN)];
+                assert_eq!(
+                    T::transpose(&call, &[T::new(3.0, 4.0)], &mut output),
+                    Ok(())
+                );
+                assert_eq!(output, [T::new(6.0, 8.0)]);
+            }
+        }
+        for_each_element!(check);
+    }
+
+    #[test]
+    fn degenerate_shapes_still_reject_invalid_arguments() {
+        type Outer<'a> = Option<(&'a [usize], &'a [usize])>;
+        fn check(
+            perm: &[usize],
+            shape: &[usize],
+            outer: Outer,
+            num_threads: usize,
+            (input_len, output_len): (usize, usize),
+            expected: Error,
+        ) {
+            let call = Call {
+                perm,
+                shape,
+                outer,
+                alpha: 1.0,
+                beta: 0.0,
+                num_threads,
+                conj: false,
+                order: MemoryOrder::RowMajor,
+            };
+            let result = f64::transpose(&call, &vec![1.0; input_len], &mut vec![0.0; output_len]);
+            assert_eq!(result, Err(expected));
+        }
+        let size = |expected, actual| Error::BufferSizeMismatch { expected, actual };
+        let range = |field, value| Error::ValueOutOfRange { field, value };
+        let big = i32::MAX as usize + 1;
+
+        check(&[], &[], None, 0, (1, 1), Error::NumThreadsZero);
+        check(&[], &[], None, 1, (2, 1), size(1, 2));
+        check(&[], &[], None, 1, (1, 0), size(1, 0));
+        check(&[], &[], Some((&[], &[])), 0, (1, 1), Error::NumThreadsZero);
+        check(&[], &[], Some((&[], &[])), 1, (0, 1), size(1, 0));
+        let length = Error::OuterSizeLengthMismatch {
+            expected: 0,
+            actual: 1,
+        };
+        check(&[], &[], Some((&[1], &[])), 1, (1, 1), length);
+
+        check(&[1, 0], &[0, 3], None, 0, (0, 0), Error::NumThreadsZero);
+        check(&[1, 0], &[0, 3], None, 1, (1, 0), size(0, 1));
+        check(
+            &[1, 0],
+            &[0, big],
+            None,
+            1,
+            (0, 0),
+            range("shape element", big),
+        );
+        let outer = Some((&[4, 5][..], &[4, 2][..]));
+        check(&[1, 0], &[0, 3], outer, 0, (20, 8), Error::NumThreadsZero);
+        check(&[1, 0], &[0, 3], outer, 1, (20, 7), size(8, 7));
+        // An outer size is converted before the thread count is checked.
+        let outer = Some((&[0, big][..], &[4, 2][..]));
+        check(
+            &[1, 0],
+            &[0, 3],
+            outer,
+            0,
+            (0, 8),
+            range("outer_size_a element", big),
+        );
+    }
+
+    #[test]
+    fn hptt_dims_match_their_dim() {
+        let rank_zero = hptt_dims(&[], &[], Some((&[], &[])), 4).unwrap().unwrap();
+        assert_eq!(
+            rank_zero,
+            HpttDims {
+                perm: vec![0],
+                shape: vec![1],
+                outer_a: Some(vec![1]),
+                outer_b: Some(vec![1]),
+                dim: 1,
+                num_threads: 4,
+            }
+        );
+        let ordinary = hptt_dims(&[1, 0], &[2, 3], Some((&[4, 5], &[6, 7])), 2);
+        assert_eq!(
+            ordinary.unwrap().unwrap(),
+            HpttDims {
+                perm: vec![1, 0],
+                shape: vec![2, 3],
+                outer_a: Some(vec![4, 5]),
+                outer_b: Some(vec![6, 7]),
+                dim: 2,
+                num_threads: 2,
+            }
+        );
+        let dense = hptt_dims(&[], &[], None, 1).unwrap().unwrap();
+        assert_eq!((dense.outer_a, dense.outer_b), (None, None));
+    }
+
+    #[test]
+    fn padded_sub_tensor_uses_both_outer_sizes() {
+        fn check<T: Element>() {
+            let at = |x: f32| T::new(x, 0.0);
+            // [[1, 2, 3], [4, 5, 6]] inside a 4x5 allocation; 9 marks the padding
+            let mut input = [at(9.0); 20];
+            for (row, values) in [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]].iter().enumerate() {
+                for (col, &x) in values.iter().enumerate() {
+                    input[row * 5 + col] = at(x);
+                }
+            }
+            let mut output = [at(-1.0); 20];
+            let call = Call {
+                perm: &[1, 0],
+                shape: &[2, 3],
+                outer: Some((&[4, 5], &[5, 4])),
+                alpha: at(1.0),
+                beta: at(0.0),
+                num_threads: 1,
+                conj: false,
+                order: MemoryOrder::RowMajor,
+            };
+            assert_eq!(T::transpose(&call, &input, &mut output), Ok(()));
+
+            // [[1, 4], [2, 5], [3, 6]] inside a 5x4 allocation
+            let mut expected = [at(-1.0); 20];
+            for (row, values) in [[1.0, 4.0], [2.0, 5.0], [3.0, 6.0]].iter().enumerate() {
+                for (col, &x) in values.iter().enumerate() {
+                    expected[row * 4 + col] = at(x);
+                }
+            }
+            assert_eq!(output, expected);
+        }
+        for_each_element!(check);
     }
 }
