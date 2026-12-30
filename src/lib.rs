@@ -372,10 +372,6 @@ impl<T> Transpose<'_, T> {
 
         // SAFETY: every array in `dims` has `dims.dim` elements, and both buffers were
         // checked above to hold the elements that the sizes describe.
-        // FIXME: HPTT can overflow 32-bit integers when the tensor or a padded allocation has
-        // more than `i32::MAX` elements, and then access memory outside the buffers, so these
-        // checks are not sufficient:
-        // https://github.com/ultimatile/hptt-rs/issues/5
         unsafe {
             match self.kernel {
                 Kernel::Real(transpose) => transpose(
@@ -1566,5 +1562,44 @@ mod tests {
             }
         }
         for_each_element!(check);
+    }
+
+    /// Two extents whose product, 2229304095, is above `i32::MAX`. In column-major order, HPTT
+    /// merges the two dimensions into one if they stay next to each other in the same order and
+    /// the first one is not padded.
+    const LONG: [usize; 2] = [65535, 34017];
+
+    #[test]
+    #[ignore = "needs 27 GB of memory, and a release build to finish in about a minute"]
+    fn merged_extent_above_i32_max() {
+        assert_matches_direct_evaluation::<f32>(&Case {
+            padded: false,
+            ..Case::padded(&[0, 1], &LONG, &LONG, &LONG)
+        });
+    }
+
+    #[test]
+    #[ignore = "needs 36 GB of memory, and a release build to finish in about a minute"]
+    fn merged_extent_above_i32_max_with_reordering() {
+        let [m, n] = LONG;
+        // On 32 threads, HPTT splits the merged dimension, and the last part starts above
+        // `i32::MAX`.
+        for num_threads in [1, 32] {
+            assert_matches_direct_evaluation::<f32>(&Case {
+                num_threads,
+                ..Case::padded(&[1, 2, 0], &[1, m, n], &[2, m, n], &[m, n, 1])
+            });
+        }
+    }
+
+    #[test]
+    #[ignore = "needs 18 GB of memory"]
+    fn offsets_above_i32_max() {
+        for num_threads in [1, 4] {
+            assert_matches_direct_evaluation::<f32>(&Case {
+                num_threads,
+                ..Case::padded(&[0, 1], &[2, 65537], &[65536, 65537], &[2, 65537])
+            });
+        }
     }
 }
