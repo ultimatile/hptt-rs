@@ -1564,8 +1564,9 @@ mod tests {
         for_each_element!(check);
     }
 
-    /// Two extents whose product, 2229304095, is above `i32::MAX`. HPTT merges the two
-    /// dimensions into one if they stay next to each other.
+    /// Two extents whose product, 2229304095, is above `i32::MAX`. In column-major order, HPTT
+    /// merges the two dimensions into one if they stay next to each other in the same order and
+    /// the first one is not padded.
     const LONG: [usize; 2] = [65535, 34017];
 
     #[test]
